@@ -1,0 +1,11 @@
+# Databricks Apps runtime config for the TravelCo Assistant chat app.
+# The endpoint name is app configuration (not code): the app reads ENDPOINT_NAME.
+command:
+  - streamlit
+  - run
+  - app.py
+env:
+  - name: 'ENDPOINT_NAME'
+    value: 'travel-assistant'
+  - name: 'STREAMLIT_GATHER_USAGE_STATS'
+    value: 'false'
