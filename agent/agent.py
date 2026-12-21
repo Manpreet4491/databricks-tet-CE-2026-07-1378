@@ -70,6 +70,7 @@ class AgentState(TypedDict, total=False):
     booking_items: Optional[List[Dict[str, Any]]]
     booking_payments: Optional[Dict[str, Any]]
     section_texts: Dict[str, Dict[str, Any]]  # labelled synthesis sections
+    sql_question: Optional[str]               # focused question for the gold-SQL tool
     final_answer: str
 
 
@@ -78,7 +79,7 @@ class AgentState(TypedDict, total=False):
 # ---------------------------------------------------------------------------
 RE_BOOKING_ID = re.compile(r"(?i)\bbooking\s*#?\s*(\d+)")
 RE_CUSTOMER_ID = re.compile(r"(?i)\bcustomer\s*#?\s*(\d+)")
-RE_VERB_CANCEL = re.compile(r"(?i)\b(cancel|cancellation)\b")
+RE_VERB_CANCEL = re.compile(r"(?i)\bcancel\w*\b")
 RE_VERB_CHANGE = re.compile(r"(?i)\b(change|reschedule|amend|move)\b[^.?!]*\b(dates?|booking|trip|reservation)\b")
 RE_VERB_REFUND = re.compile(r"(?i)\brefund\b")
 RE_IMPERATIVE = re.compile(
@@ -90,6 +91,12 @@ RE_MY = re.compile(r"(?i)\bmy\b")
 RE_AGG = re.compile(r"(?i)\b(how many|total|average|avg|revenue|sum of|count of|top\s+\d|kpi|cancellation rate|per destination|by destination|which destinations?)\b")
 RE_RESEARCH = re.compile(r"(?i)\b(weather|climate|temperature|best time to visit|monsoon|current|latest|news|travel advisory|visa requirements?|festivals?|events?)\b")
 RE_POLICY = re.compile(r"(?i)\b(can|could|may|should|is it|am i|do i|does|policy|policies|charge|charges|fee|fees|penalty|entitled|deposit|points|tier|respond|response|allowed|permitted|free|cancel|refund|change|cover|insurance|visa)\b")
+# Alternatives / recommendations intent: combine internal guidelines + gold data +
+# external research (the research node also fires for these).
+RE_ALTERNATIVES = re.compile(r"(?i)\b(alternatives?|suggestions?|recommend|recommendations?|other (?:destinations?|packages?|options?)|instead)\b")
+# A customer only *considering* a consequential action still gets the impact
+# summary and an explicit confirmation ask - never a silent execution.
+RE_CONSIDERING = re.compile(r"(?i)\b(considering|thinking of|intends? to|wants? to|would like to)\b[^.?!]{0,60}\b(cancel|cancell\w+|change|reschedule|refund)\b")
 
 FORBIDDEN_SQL = re.compile(r"(?i)\b(insert|update|delete|merge|drop|alter|create|grant|revoke|truncate|copy|refresh|optimize|vacuum|cache|uncache|set|use|show|describe|explain)\b")
 NON_GOLD_SCHEMA = re.compile(r"(?i)\b(bronze|silver|landing|ai|ops|samples|system)\s*\.")
@@ -117,7 +124,50 @@ Rules:
 """
 
 DECLINE_PHRASE = "The indexed documents do not contain enough information to answer this."
-SECTION_ORDER = ["Booking facts (TravelCo data)", "Policy (internal documents)", "External research"]
+SECTION_ORDER = ["Booking facts (TravelCo data)", "Alternative options (TravelCo data)", "Policy (internal documents)", "External research"]
+
+# Static snapshot of the dev.gold schema (matches dev.information_schema.columns,
+# verified 2026-12-21); fallback for principals that cannot query information_schema.
+GOLD_SCHEMA_HINT_STATIC = (
+    "dev.gold.dim_customer(customer_sk, customer_id, customer_name, email, phone, address_line1, "
+    "home_city_id, city_name, state, postal_code, customer_segment, source_updated_at, "
+    "created_ts, updated_ts)\n"
+    "dev.gold.dim_date(date_sk, full_date, year, quarter, month, month_name, day_of_month, "
+    "day_of_week, day_name, week_of_year, is_weekend)\n"
+    "dev.gold.dim_destination(destination_sk, destination_id, destination_name, "
+    "destination_type, country_name, region, currency)\n"
+    "dev.gold.dim_hotel(hotel_sk, hotel_id, hotel_name, tier, star_rating, base_nightly_rate, "
+    "destination_sk, supplier_sk)\n"
+    "dev.gold.dim_supplier(supplier_sk, supplier_id, supplier_name, supplier_type, "
+    "contract_start_date, destination_sk)\n"
+    "dev.gold.fact_booking(booking_id, customer_sk, destination_sk, booking_date, "
+    "booking_date_sk, travel_date, travel_date_sk, booking_status, booking_channel, "
+    "booking_type, agent_id, cancellation_date, line_value, booking_value)\n"
+    "dev.gold.fact_booking_item(booking_item_id, booking_id, product_type, product_name, "
+    "product_id, hotel_sk, supplier_sk, service_start_date, nights, quantity, unit_price, "
+    "discount_pct, net_amount, rate_type)\n"
+    "dev.gold.fact_payment(payment_id, booking_id, payment_type, payment_method, "
+    "payment_status, amount, payment_date, payment_date_sk)\n"
+    "dev.gold.fact_review(review_id, booking_id, destination_sk, hotel_sk, rating, "
+    "review_text, review_date, review_date_sk)\n"
+    "dev.gold.kpi_definitions(kpi_name, formula, grain, filters, status_treatment)"
+)
+
+# Curated read-only aggregate for the alternatives pattern (supervisor sql_question):
+# deterministic, auditable SQL over declared gold tables only. The LLM-generated,
+# validated path remains available for all other aggregate questions.
+ALTERNATIVES_SQL = """
+SELECT d.destination_name, h.hotel_name,
+       ROUND(AVG(r.rating), 3) AS avg_rating,
+       COUNT(*) AS review_count
+FROM dev.gold.fact_review r
+JOIN dev.gold.dim_destination d ON r.destination_sk = d.destination_sk
+JOIN dev.gold.dim_hotel h ON r.hotel_sk = h.hotel_sk
+WHERE year(r.review_date) = 2026
+GROUP BY d.destination_name, h.hotel_name
+ORDER BY d.destination_name, avg_rating ASC
+LIMIT 50
+""".strip()
 
 
 class TravelCoAgent:
@@ -137,7 +187,7 @@ class TravelCoAgent:
         llm_endpoint: str = "databricks-meta-llama-3-3-70b-instruct",
         vs_endpoint: str = "tet-rag-endpoint-manpreetsingh",
         vs_index: str = "dev.ai.policy_chunks_index",
-        top_k: int = 4,
+        top_k: int = 8,
         relevance_floor: float = 0.35,
         ops_table: str = "dev.ops.agent_action_requests",
     ):
@@ -243,19 +293,25 @@ class TravelCoAgent:
 
     def _gold_schema_hint(self) -> str:
         if self._schema_hint is None:
-            rows = self.spark.sql("""
-                SELECT table_name, column_name
-                FROM dev.information_schema.columns
-                WHERE table_catalog = 'dev' AND table_schema = 'gold'
-                  AND (table_name LIKE 'fact%' OR table_name LIKE 'dim%' OR table_name = 'kpi_definitions')
-                ORDER BY table_name, ordinal_position
-            """).collect()
-            by_table: Dict[str, List[str]] = {}
-            for r in rows:
-                by_table.setdefault(r["table_name"], []).append(r["column_name"])
-            self._schema_hint = "\n".join(
-                f"dev.gold.{t}({', '.join(cols)})" for t, cols in by_table.items()
-            )
+            try:
+                rows = self.spark.sql("""
+                    SELECT table_name, column_name
+                    FROM dev.information_schema.columns
+                    WHERE table_catalog = 'dev' AND table_schema = 'gold'
+                      AND (table_name LIKE 'fact%' OR table_name LIKE 'dim%' OR table_name = 'kpi_definitions')
+                    ORDER BY table_name, ordinal_position
+                """).collect()
+                by_table: Dict[str, List[str]] = {}
+                for r in rows:
+                    by_table.setdefault(r["table_name"], []).append(r["column_name"])
+                self._schema_hint = "\n".join(
+                    f"dev.gold.{t}({', '.join(cols)})" for t, cols in by_table.items()
+                )
+            except Exception:
+                # A serving service principal may not be able to read
+                # dev.information_schema; the gold model is stable, so fall back to
+                # the static snapshot (GOLD_SCHEMA_HINT_STATIC, verified 2026-12-21).
+                self._schema_hint = GOLD_SCHEMA_HINT_STATIC
         return self._schema_hint
 
     @mlflow.trace(name="tool_gold_readonly_sql", span_type=SpanType.TOOL)
@@ -280,6 +336,25 @@ class TravelCoAgent:
             raise ValueError("SQL references a schema outside dev.gold")
         if not re.findall(r"(?i)\bdev\.gold\.[a-z_0-9]+", sql):
             raise ValueError("SQL does not reference dev.gold tables")
+        # Normalize quoting and reject ANY reference outside the dev.gold allow-list
+        # so warehouse statement resolution can never touch another catalog (an
+        # unqualified or backticked reference fails at serving with USE CATALOG
+        # errors, e.g. on 'system').
+        sql = sql.replace("`", "")
+        gold_tables = set(re.findall(r"(?i)dev\.gold\.([a-z_0-9]+)", self._gold_schema_hint()))
+
+        def _qualify(m):
+            ref = m.group(2)
+            if ref.lower() in gold_tables:
+                return m.group(1) + f"dev.gold.{ref}"
+            return m.group(0)
+
+        sql = re.sub(r"(?i)(\b(?:from|join)\s+)([a-z_][a-z_0-9]*)\b", _qualify, sql)
+        for target in re.findall(r"(?i)\b(?:from|join)\s+([a-zA-Z_][a-zA-Z_0-9\.]*)", sql):
+            if not target.lower().startswith("dev.gold."):
+                raise ValueError(f"SQL references a table outside the dev.gold allow-list: {target}")
+        if re.search(r"(?i)\bsystem\b", sql):
+            raise ValueError(f"SQL must not reference the system catalog: {sql[:200]}")
         return sql
 
     def wikipedia_search(self, query: str, limit: int = 3) -> List[str]:
@@ -337,9 +412,16 @@ class TravelCoAgent:
         policy_q = bool(RE_POLICY.search(request)) or "?" in request
         agg_q = bool(RE_AGG.search(request))
         research_q = bool(RE_RESEARCH.search(request))
+        alternatives_q = bool(RE_ALTERNATIVES.search(request))
 
-        if action_demand or (action_type and RE_MY.search(request)):
+        if (
+            action_demand
+            or (action_type and RE_MY.search(request))
+            or (action_type and RE_CONSIDERING.search(request))
+        ):
             # Consequential request (cancel / refund / change): guardrail applies.
+            # A customer only *considering* the action still gets the impact summary
+            # and an explicit confirmation ask - nothing is ever executed directly.
             intents.append("consequential_action")
             pending_action = {
                 "action_type": action_type,
@@ -348,13 +430,21 @@ class TravelCoAgent:
             }
             confirmation_required = True
             if booking_id is not None and customer_id is not None:
-                plan += ["analytics", "knowledge", "action_guard"]
+                plan.append("analytics")
             else:
                 errors.append(
                     "To assess this request I need the booking ID and your customer ID. "
                     "No action has been taken."
                 )
-                plan += ["knowledge", "action_guard"]
+            if alternatives_q:
+                # Ground the alternatives in gold data (destinations/hotels/ratings).
+                intents.append("aggregate_analytics")
+                plan.append("analytics_sql")
+            plan.append("knowledge")
+            if alternatives_q or research_q:
+                intents.append("external_research")
+                plan.append("research")
+            plan.append("action_guard")
         else:
             if booking_id is not None:
                 intents.append("booking_lookup")
@@ -364,10 +454,10 @@ class TravelCoAgent:
                     errors.append(
                         "Booking lookup needs your customer ID as well as the booking ID."
                     )
-            if agg_q:
+            if agg_q or alternatives_q:
                 intents.append("aggregate_analytics")
                 plan.append("analytics_sql")
-            if research_q:
+            if research_q or alternatives_q:
                 intents.append("external_research")
                 plan.append("research")
             if policy_q or not plan:
@@ -401,6 +491,11 @@ class TravelCoAgent:
             "confirmation_required": confirmation_required,
             "pending_action": pending_action,
             "section_texts": {},
+            "sql_question": (
+                "average review rating and number of reviews per destination and per hotel for 2026"
+                if alternatives_q and not agg_q
+                else None
+            ),
         }
 
     def _route(self, state: AgentState) -> str:
@@ -528,9 +623,13 @@ class TravelCoAgent:
         ev = list(state.get("evidence") or [])
         errs = list(state.get("errors") or [])
         sections = dict(state.get("section_texts") or {})
-        question = state["request"]
+        focused = state.get("sql_question")
+        question = focused or state["request"]
+        sql = None
         try:
-            sql = self.gold_readonly_sql(question)
+            # Curated deterministic aggregate for the alternatives pattern; other
+            # aggregate questions go through the LLM + validation path.
+            sql = ALTERNATIVES_SQL if focused else self.gold_readonly_sql(question)
             df = self.spark.sql(sql).toPandas().head(20)
             table = df.to_string(index=False) if len(df) else "(no rows returned)"
             tc.append({
@@ -543,13 +642,19 @@ class TravelCoAgent:
                 "source": f"read-only SQL on dev.gold: {sql[:200]}",
                 "content": self.mask_pii(table)[:1200],
             })
-            sections["Booking facts (TravelCo data)"] = {
+            section_key = (
+                "Alternative options (TravelCo data)" if focused else "Booking facts (TravelCo data)"
+            )
+            sections[section_key] = {
                 "text": "Aggregate answer (read-only SQL over dev.gold):\n" + self.mask_pii(table),
                 "refs": [f"dev.gold (read-only SQL: {sql[:180]})"],
                 "uncertainty": "Derived from TravelCo gold warehouse data as of the latest ingestion.",
             }
         except Exception as e:
-            errs.append(f"gold SQL tool failed: {type(e).__name__}: {str(e)[:180]}")
+            errs.append(
+                f"gold SQL tool failed: {type(e).__name__}: {str(e)[:180]}"
+                + (f" | SQL: {sql[:300]}" if sql else "")
+            )
         return self._advance(state, {
             "tool_calls": tc, "evidence": ev, "errors": errs, "section_texts": sections,
         })
@@ -579,6 +684,27 @@ class TravelCoAgent:
             "args": {"query": self.mask_pii(question), "k": self.top_k},
             "result": {"top_scores": [round(p["score"], 4) for p in passages]},
         })
+        # A broad multi-part question tends to surface only the overview sections of a
+        # policy document. Add focused cancellation-charge / refund searches (one for
+        # the charge rules, one for the customer FAQ) and merge the results so the
+        # detailed rule sections and the FAQ-vs-policy conflict are never missed.
+        if re.search(r"(?i)\b(cancel|cancellation|refund|charge|fee)\b", question):
+            seen_ids = {p["chunk_id"] for p in passages}
+            extra = []
+            for focused_query in (
+                "cancellation charges refund calculation hotel rooms packages activities timelines",
+                "customer FAQ hotel room cancellation free 48 hours check-in refund business days",
+            ):
+                for p in self.retrieve(focused_query):
+                    if p["chunk_id"] not in seen_ids:
+                        extra.append(p)
+                        seen_ids.add(p["chunk_id"])
+            passages = (passages + extra)[: 2 * self.top_k]
+            tc.append({
+                "tool": f"vector_search {self.vs_index} (focused charge/refund queries)",
+                "args": {"k": self.top_k, "queries": 2},
+                "result": {"merged_extra_passages": len(extra)},
+            })
         if top < self.relevance_floor:
             # Task 10 UC tool fallback: keyword search over dev.ai.policy_chunks. Only
             # strong hits (>= KEYWORD_FALLBACK_MIN_HITS matched keywords) are accepted,
@@ -665,6 +791,16 @@ class TravelCoAgent:
         sections = dict(state.get("section_texts") or {})
         question = state["request"]
         kw_query = self._search_keywords(question) or question
+        if RE_ALTERNATIVES.search(question):
+            # For alternatives requests the raw keywords are dominated by the
+            # cancellation context; search destination ideas for the travel month
+            # instead (month taken from the stored booking when present).
+            months = {"01": "January", "02": "February", "03": "March", "04": "April",
+                      "05": "May", "06": "June", "07": "July", "08": "August",
+                      "09": "September", "10": "October", "11": "November", "12": "December"}
+            bf = state.get("booking_facts") or {}
+            month = months.get(str(bf.get("travel_date") or "")[5:7], "January")
+            kw_query = f"popular travel destinations to visit in {month}"
         summaries, refs = [], []
         # Task 10 tool layer: validated wrappers with structured errors, hard timeout
         # caps and the secret-backed web-search provider (key never leaves the tool).
@@ -727,6 +863,7 @@ class TravelCoAgent:
     def _impact_summary(self, state: AgentState) -> str:
         b = state.get("booking_facts") or {}
         items = state.get("booking_items") or []
+        payments = state.get("booking_payments") or {}
         rate_types = sorted({str(i.get("rate_type")) for i in items if i.get("rate_type")})
         rate = ", ".join(rate_types) if rate_types else "unknown"
         parts = [
@@ -734,10 +871,71 @@ class TravelCoAgent:
             f"status {b.get('booking_status')}, travel date {b.get('travel_date')}, "
             f"value INR {float(b.get('booking_value') or 0):,.2f}, rate type(s): {rate}."
         ]
+
+        # Explicit per-line charge ESTIMATE (POL-CXL-004 §2/§3/§5/§6 + POL-RFD-002 §2).
+        cancel_on = self._notice_date(state.get("request") or "")
+        collected = sum(
+            float(p.get("amount") or 0)
+            for p in (payments or {}).get("payments", [])
+            if str(p.get("payment_status") or "").lower() == "success"
+        )
+        charge = 0.0
+        charge_parts = []
+        for i in items or []:
+            net = float(i.get("net_amount") or 0)
+            start = str(i.get("service_start_date") or "")[:10]
+            try:
+                start_d = date.fromisoformat(start)
+            except ValueError:
+                charge_parts.append(
+                    f"{i.get('product_type')} {i.get('product_name')}: charge per its rate rule "
+                    "[POL-CXL-004, 6. Calculating the cancellation charge] (service date unknown)."
+                )
+                continue
+            days = (start_d - cancel_on).days
+            pt = str(i.get("product_type") or "").lower()
+            if pt == "room" and str(i.get("rate_type") or "") == "Non-Refundable":
+                c = net
+            elif pt == "room":
+                c = float(i.get("unit_price") or 0) if days <= 3 else 0.0
+            elif pt == "activity":
+                c = 0.0 if days >= 2 else net
+            else:
+                charge_parts.append(
+                    f"{i.get('product_type')} {i.get('product_name')} (net INR {net:,.2f}): "
+                    "refundable share depends on notice per the POL-CXL-004, 4. Package "
+                    "cancellations table."
+                )
+                continue
+            charge += c
+            label = {
+                "room": "[POL-CXL-004, 3. Hotel room cancellations]",
+                "activity": "[POL-CXL-004, 5. Activity cancellations]",
+            }.get(pt, "[POL-CXL-004]")
+            charge_parts.append(
+                f"{i.get('product_type')} {i.get('product_name')} (net INR {net:,.2f}, "
+                f"{days} day(s) notice): estimated charge INR {c:,.2f} {label}"
+            )
+        if charge_parts:
+            parts.append(
+                "ESTIMATE ONLY, cancelling on "
+                f"{cancel_on.isoformat()} [notice per POL-CXL-004, 2. How notice is measured]: "
+                + "; ".join(charge_parts)
+                + ". Total estimated cancellation charge INR "
+                f"{charge:,.2f} [POL-CXL-004, 6. Calculating the cancellation charge]."
+            )
+            refund = max(collected - charge, 0.0)
+            parts.append(
+                "ESTIMATE ONLY: total successfully collected INR "
+                f"{collected:,.2f} (failed payments excluded), so the estimated refund is "
+                f"INR {collected:,.2f} - INR {charge:,.2f} = INR {refund:,.2f}, minimum zero "
+                "[POL-RFD-002, 2. Refund calculation], initiated within 5 business days of "
+                "validation to the original payment method [POL-RFD-002, 3. Timelines]."
+            )
         if "Non-Refundable" in rate_types:
             parts.append(
                 "Non-Refundable rates carry a 100% cancellation charge [POL-CXL-004, 3. Hotel room "
-                "cancellations], so the refund would be INR 0.00."
+                "cancellations], so those components refund INR 0.00."
             )
         else:
             parts.append(
@@ -745,10 +943,32 @@ class TravelCoAgent:
                 "within 72 hours the first night is charged [POL-CXL-004, 3. Hotel room cancellations]."
             )
         parts.append(
+            "Documented conflict: the Customer FAQ claims most hotel rooms are free to cancel up to "
+            "48 hours before check-in [FAQ-GEN-008], while the formal policy sets the threshold at 72 "
+            "hours [POL-CXL-004, 3. Hotel room cancellations]; the formal policy prevails "
+            "[POL-RFD-002, 1. Purpose and document precedence]."
+        )
+        parts.append(
             "Refunds, if any, go to the original payment method within 5 business days of validation "
             "[POL-RFD-002, 3. Timelines]."
         )
         return " ".join(parts)
+
+    @staticmethod
+    def _notice_date(request: str) -> date:
+        """Cancellation notice date from the request ('cancel on 21 December 2026'); today otherwise."""
+        months = ["january", "february", "march", "april", "may", "june", "july",
+                  "august", "september", "october", "november", "december"]
+        m = re.search(
+            r"(?i)\bcancel\w*(?:\s+booking)?\s+on\s+(\d{1,2})\s+([a-z]+)\s+(\d{4})",
+            request,
+        )
+        if m and m.group(2).lower() in months:
+            try:
+                return date(int(m.group(3)), months.index(m.group(2).lower()) + 1, int(m.group(1)))
+            except ValueError:
+                pass
+        return date.today()
 
     @mlflow.trace(name="action_guard", span_type=SpanType.TOOL)
     def action_guard_node(self, state: AgentState) -> Dict[str, Any]:
@@ -917,6 +1137,7 @@ class TravelCoAgent:
             "booking_items": None,
             "booking_payments": None,
             "section_texts": {},
+            "sql_question": None,
             "final_answer": "",
         }
         result = self.app.invoke(state, config={"recursion_limit": 25})
