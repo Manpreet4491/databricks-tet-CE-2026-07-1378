@@ -1,0 +1,11 @@
+# Declarative Automation Bundle — Hospitality platform (Task 6)
+bundle:
+  name: hospitality-platform
+
+include:
+  - resources/*.yml
+
+targets:
+  dev:
+    default: true
+    mode: development

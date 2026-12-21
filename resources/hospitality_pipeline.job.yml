@@ -1,0 +1,57 @@
+# Platform job: ingest_bronze -> silver_transform -> dq_gate -> scd1_customer -> gold_build.
+# gold_build includes the Gold-vs-Silver reconciliation (ops.reconciliation).
+# dq_gate fails the job when any table's reject rate exceeds dq_reject_threshold_pct.
+# simulate_failure=true makes silver_transform fail so downstream tasks never run.
+resources:
+  jobs:
+    hospitality_platform_job:
+      name: hospitality-platform-${bundle.target}
+      parameters:
+        - name: catalog
+          default: dev
+        - name: env
+          default: dev
+        - name: batch_id
+          default: b001
+        - name: as_of_date
+          default: '2026-12-21'
+        - name: dq_reject_threshold_pct
+          default: '10'
+        - name: simulate_failure
+          default: 'false'
+      tasks:
+        - task_key: ingest_bronze
+          notebook_task:
+            notebook_path: ${workspace.file_path}/notebooks/02_bronze_ingestion
+            source: WORKSPACE
+          timeout_seconds: 1800
+          max_retries: 1
+          min_retry_interval_millis: 60000
+        - task_key: silver_transform
+          depends_on:
+            - task_key: ingest_bronze
+          notebook_task:
+            notebook_path: ${workspace.file_path}/notebooks/03_silver_quality
+            source: WORKSPACE
+          timeout_seconds: 1800
+        - task_key: dq_gate
+          depends_on:
+            - task_key: silver_transform
+          notebook_task:
+            notebook_path: ${workspace.file_path}/notebooks/dq_gate
+            source: WORKSPACE
+          timeout_seconds: 900
+        - task_key: scd1_customer
+          depends_on:
+            - task_key: dq_gate
+          notebook_task:
+            notebook_path: ${workspace.file_path}/notebooks/04_scd1_customer
+            source: WORKSPACE
+          timeout_seconds: 1800
+        - task_key: gold_build
+          depends_on:
+            - task_key: scd1_customer
+          notebook_task:
+            notebook_path: ${workspace.file_path}/notebooks/05_gold_model
+            source: WORKSPACE
+          timeout_seconds: 1800
